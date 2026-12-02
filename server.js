@@ -10,7 +10,21 @@ app.disable('x-powered-by');
 app.use(helmet());
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ extended: false }));
-app.use(express.static(path.join(__dirname, 'public')));
+const publicDir = path.join(__dirname, 'public');
+
+// Serve the homepage explicitly. Keep static assets (CSS, JS, images) available.
+app.get('/', (_req, res) => {
+  res.sendFile(path.join(publicDir, 'index.html'), (err) => {
+    if (err) {
+      console.error('Could not serve public/index.html:', err.message);
+      if (!res.headersSent) {
+        res.status(404).send('NexaEarn homepage not found. Check that index.html exists inside the public folder.');
+      }
+    }
+  });
+});
+
+app.use(express.static(publicDir, { index: false }));
 
 const requiredEnv = ['SUPABASE_URL', 'SUPABASE_SECRET_KEY'];
 for (const key of requiredEnv) if (!process.env[key]) console.warn(`Missing ${key}; API calls will fail until configured.`);
@@ -37,7 +51,7 @@ async function auth(req, res, next) {
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data.user) return fail(res, 401, 'Your session has expired. Please log in again.');
     req.authUser = data.user;
-    const { data: profile, error: profileError } = await supabase.from('users').select('id,name,email,phone,referral_code,referred_by,role,is_active,created_at').eq('id', data.user.id).maybeSingle();
+    const { data: profile, error: profileError } = await supabase.from('users').select('id,name,phone,referral_code,referred_by,role,is_active,created_at').eq('id', data.user.id).maybeSingle();
     if (profileError) throw profileError;
     if (!profile) return fail(res, 403, 'Your member profile is not ready. Contact support.');
     req.profile = profile;
@@ -59,41 +73,92 @@ async function db(query) {
   return data;
 }
 
-// ---------- Auth and member profile ----------
+// ---------- Phone/password authentication with Supabase SMS OTP ----------
+function e164(phone) { return '+' + phone; }
+async function resolveReferrer(referralCode) {
+  const code = clean(referralCode).toUpperCase();
+  if (!code) return null;
+  const referrer = await db(supabase.from('users').select('id').eq('referral_code', code).maybeSingle());
+  if (!referrer) throw Object.assign(new Error('This invitation link is invalid or expired.'), { status: 400 });
+  return referrer.id;
+}
+async function ensureMemberProfile(authUser) {
+  const existing = await db(supabase.from('users').select('id,name,phone,referral_code,role,is_active,created_at').eq('id', authUser.id).maybeSingle());
+  if (existing) return existing;
+  const phone = phoneKE(authUser.phone || authUser.user_metadata?.phone);
+  if (!phone) throw new Error('Verified account is missing a valid Kenyan phone number. Contact support.');
+  const meta = authUser.user_metadata || {};
+  let referredBy = null;
+  const candidateReferrer = meta.referrer_id;
+  if (candidateReferrer && isUuid(candidateReferrer) && candidateReferrer !== authUser.id) {
+    const found = await db(supabase.from('users').select('id').eq('id', candidateReferrer).maybeSingle());
+    referredBy = found?.id || null;
+  }
+  // Keep the legacy email column populated without collecting or displaying an email address.
+  const internalEmail = `${phone}@phone.nexaearn.invalid`;
+  let profile = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const referralCode = crypto.randomBytes(5).toString('hex').toUpperCase();
+    const { data, error } = await supabase.from('users').insert({
+      id: authUser.id, name: clean(meta.name) || 'Member', email: internalEmail, phone,
+      referral_code: referralCode, referred_by: referredBy, role: 'member', is_active: false, password_hash: null
+    }).select('id,name,phone,referral_code,role,is_active,created_at').single();
+    if (!error) { profile = data; break; }
+    if (error.code !== '23505' || attempt === 4) throw error;
+  }
+  return profile;
+}
 app.post('/api/register', async (req, res, next) => {
   try {
-    const name = clean(req.body.name), email = clean(req.body.email).toLowerCase();
-    const phone = phoneKE(req.body.phone), password = String(req.body.password || '');
-    const referral = clean(req.body.referral).toUpperCase();
-    if (name.length < 2 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !phone || password.length < 10)
-      return fail(res, 400, 'Enter your name, valid email, Kenyan M-Pesa number and password of at least 10 characters.');
-    let referrer = null;
-    if (referral) {
-      referrer = await db(supabase.from('users').select('id').eq('referral_code', referral).maybeSingle());
-      if (!referrer) return fail(res, 400, 'Referral code not found.');
+    const name = clean(req.body.name);
+    const phone = phoneKE(req.body.phone);
+    const password = String(req.body.password || '');
+    if (name.length < 2 || name.length > 100 || !phone || password.length < 10 || password.length > 128)
+      return fail(res, 400, 'Enter your full name, valid Kenyan phone number and a password of at least 10 characters.');
+    const referredBy = await resolveReferrer(req.body.referral_code);
+    const { data, error } = await supabase.auth.signUp({
+      phone: e164(phone), password,
+      options: { data: { name, referrer_id: referredBy } }
+    });
+    if (error) return fail(res, 400, error.message);
+    if (!data.user) return fail(res, 400, 'Registration could not be started. Please try again.');
+    if (data.session) {
+      // Some Supabase configurations auto-confirm phone numbers. Ensure the profile exists in that case.
+      await ensureMemberProfile(data.user);
+      return res.status(201).json({ access_token: data.session.access_token, refresh_token: data.session.refresh_token, phone, message: 'Account created and phone verified.' });
     }
-    const { data: signUp, error: signUpError } = await supabase.auth.signUp({ email, password, options: { data: { name, phone } } });
-    if (signUpError) return fail(res, 400, signUpError.message);
-    if (!signUp.user) return fail(res, 400, 'Registration could not be completed.');
-    const userId = signUp.user.id;
-    const referralCode = crypto.randomBytes(4).toString('hex').toUpperCase();
-    const profile = await db(supabase.from('users').upsert({
-      id: userId, name, email, phone, referral_code: referralCode,
-      referred_by: referrer?.id || null, role: 'member', is_active: false, password_hash: null
-    }, { onConflict: 'id' }).select('id,name,email,phone,referral_code,role,is_active').single());
-    // Supabase may require email confirmation. A token is returned only when the project allows immediate sign-in.
-    res.status(201).json({ user: profile, access_token: signUp.session?.access_token || null,
-      requires_email_confirmation: !signUp.session,
-      message: 'Account created. Pay the KSh 100 registration fee using M-Pesa to activate your account.' });
+    return res.status(202).json({ otp_required: true, phone, message: `A verification code has been sent by SMS to ${phone}. Enter it to finish creating your account.` });
   } catch (e) { next(e); }
 });
-
+app.post('/api/verify-otp', async (req, res, next) => {
+  try {
+    const phone = phoneKE(req.body.phone);
+    const otp = clean(req.body.token).replace(/\s/g, '');
+    if (!phone || !/^\d{4,8}$/.test(otp)) return fail(res, 400, 'Enter your Kenyan phone number and the SMS verification code.');
+    const { data, error } = await supabase.auth.verifyOtp({ phone: e164(phone), token: otp, type: 'sms' });
+    if (error || !data.session || !data.user) return fail(res, 400, error?.message || 'The verification code is invalid or expired.');
+    const profile = await ensureMemberProfile(data.user);
+    return res.json({ access_token: data.session.access_token, refresh_token: data.session.refresh_token, user: profile, message: 'Phone verified successfully.' });
+  } catch (e) { next(e); }
+});
+app.post('/api/resend-otp', async (req, res, next) => {
+  try {
+    const phone = phoneKE(req.body.phone);
+    if (!phone) return fail(res, 400, 'Enter a valid Kenyan phone number.');
+    const { error } = await supabase.auth.resend({ type: 'sms', phone: e164(phone) });
+    if (error) return fail(res, 400, error.message);
+    res.json({ ok: true, message: `A new verification code has been sent to ${phone}.` });
+  } catch (e) { next(e); }
+});
 app.post('/api/login', async (req, res, next) => {
   try {
-    const email = clean(req.body.email).toLowerCase(), password = String(req.body.password || '');
-    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error || !data.session) return fail(res, 401, error?.message || 'Unable to sign in.');
-    res.json({ access_token: data.session.access_token, refresh_token: data.session.refresh_token, user: data.user });
+    const phone = phoneKE(req.body.phone);
+    const password = String(req.body.password || '');
+    if (!phone || !password) return fail(res, 400, 'Enter your phone number and password.');
+    const { data, error } = await supabase.auth.signInWithPassword({ phone: e164(phone), password });
+    if (error || !data.session || !data.user) return fail(res, 401, error?.message || 'Unable to sign in. Verify your phone number first.');
+    const profile = await ensureMemberProfile(data.user);
+    res.json({ access_token: data.session.access_token, refresh_token: data.session.refresh_token, user: profile });
   } catch (e) { next(e); }
 });
 app.post('/api/logout', auth, async (req, res, next) => {
@@ -103,21 +168,22 @@ app.post('/api/logout', auth, async (req, res, next) => {
 });
 app.get('/api/me', auth, async (req, res, next) => {
   try {
-    const [ledger, withdrawals, transactions] = await Promise.all([
+    const [ledger, withdrawals, transactions, surveyWallet] = await Promise.all([
       db(supabase.from('ledger').select('amount').eq('user_id', req.profile.id)),
-      db(supabase.from('withdrawals').select('amount,fee,status').eq('user_id', req.profile.id).in('status', ['pending','processing'])),
-      db(supabase.from('ledger').select('id,amount,kind,note,created_at').eq('user_id', req.profile.id).order('created_at', { ascending: false }).limit(15))
+      db(supabase.from('withdrawals').select('amount,fee,status').eq('user_id', req.profile.id).in('status', ['pending','processing','paid'])),
+      db(supabase.from('ledger').select('id,amount,kind,note,created_at').eq('user_id', req.profile.id).order('created_at', { ascending: false }).limit(15)),
+      db(supabase.from('survey_wallets').select('balance').eq('user_id', req.profile.id).maybeSingle())
     ]);
-    const balance = ledger.reduce((n, x) => n + Number(x.amount), 0);
-    const pending = withdrawals.reduce((n, x) => n + Number(x.amount), 0);
-    const { data: surveyWallet } = await supabase.from('survey_wallets').select('balance').eq('user_id', req.profile.id).maybeSingle();
-    res.json({ user: req.profile, balance, pending, survey_reward_balance: surveyWallet?.balance || 0, transactions });
+    const lifetime = ledger.reduce((n, x) => n + Number(x.amount), 0);
+    const reserved = withdrawals.reduce((n, x) => n + Number(x.amount), 0);
+    const balance = Math.max(0, lifetime - reserved);
+    res.json({ user: req.profile, balance, reserved, pending: reserved, lifetime_earnings: lifetime, survey_reward_balance: surveyWallet?.balance || 0, transactions });
   } catch (e) { next(e); }
 });
 
 app.get('/api/referrals', auth, async (req, res, next) => {
   try {
-    const referrals = await db(supabase.from('users').select('id,name,email,is_active,created_at').eq('referred_by', req.profile.id).order('created_at', { ascending: false }));
+    const referrals = await db(supabase.from('users').select('id,name,is_active,created_at').eq('referred_by', req.profile.id).order('created_at', { ascending: false }));
     res.json({ referrals });
   } catch (e) { next(e); }
 });
@@ -137,7 +203,7 @@ app.get('/api/tasks', auth, activeMember, async (req, res, next) => {
     const tasks = await db(supabase.from('tasks').select('id,title,description,reward,active,category,unlocking_fee,instructions,requirements,max_submissions,created_at').eq('active', true).order('created_at', { ascending: false }));
     const unlocks = await db(supabase.from('task_unlocks').select('task_id').eq('user_id', req.profile.id));
     const unlocked = new Set(unlocks.map(x => x.task_id));
-    res.json({ tasks: tasks.map(t => ({ ...t, unlocked: unlocked.has(t.id) })) });
+    res.json({ tasks: tasks.map(t => ({ ...t, unlocking_fee: 400, unlocked: unlocked.has(t.id) })) });
   } catch (e) { next(e); }
 });
 app.post('/api/tasks/:id/unlock', auth, activeMember, async (req, res, next) => {
@@ -148,7 +214,7 @@ app.post('/api/tasks/:id/unlock', auth, activeMember, async (req, res, next) => 
     if (existing) return res.json({ unlocked: true, message: 'This task is already unlocked.' });
     const pending = await db(supabase.from('mpesa_payments').select('id').eq('user_id', req.profile.id).eq('purpose', 'task_unlock').eq('target_id', task.id).in('status', ['initiating','pending']).maybeSingle());
     if (pending) return fail(res, 409, 'A task unlock payment is already awaiting confirmation. Check your M-Pesa messages.');
-    return await startStkPayment(req, res, next, { purpose: 'task_unlock', targetId: task.id, amount: Number(task.unlocking_fee || 400) });
+    return await startStkPayment(req, res, next, { purpose: 'task_unlock', targetId: task.id, amount: 400 });
   } catch (e) { next(e); }
 });
 app.post('/api/tasks/:id/submit', auth, activeMember, async (req, res, next) => {
@@ -201,6 +267,11 @@ app.post('/api/surveys/:id/submit', auth, activeMember, async (req, res, next) =
 
 // ---------- M-Pesa Daraja STK Push ----------
 function darajaBase() { return process.env.MPESA_ENV === 'production' ? 'https://api.safaricom.co.ke' : 'https://sandbox.safaricom.co.ke'; }
+function darajaTimestamp() {
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Africa/Nairobi', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date());
+  const value = Object.fromEntries(parts.filter(x => x.type !== 'literal').map(x => [x.type, x.value]));
+  return `${value.year}${value.month}${value.day}${value.hour}${value.minute}${value.second}`;
+}
 async function darajaToken() {
   const key = process.env.MPESA_CONSUMER_KEY, secret = process.env.MPESA_CONSUMER_SECRET;
   if (!key || !secret) throw new Error('M-Pesa Daraja credentials are not configured.');
@@ -217,7 +288,7 @@ async function startStkPayment(req, res, next, { purpose, targetId, amount }) {
     if (!process.env.MPESA_SHORTCODE || !process.env.MPESA_PASSKEY || !process.env.MPESA_CALLBACK_URL) return fail(res, 503, 'M-Pesa is not fully configured yet. No payment was initiated.');
     const payment = await db(supabase.from('mpesa_payments').insert({ user_id: req.profile.id, purpose, target_id: targetId || null, amount, phone, status: 'initiating' }).select().single());
     const token = await darajaToken();
-    const timestamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+    const timestamp = darajaTimestamp();
     const password = Buffer.from(`${process.env.MPESA_SHORTCODE}${process.env.MPESA_PASSKEY}${timestamp}`).toString('base64');
     const payload = { BusinessShortCode: process.env.MPESA_SHORTCODE, Password: password, Timestamp: timestamp,
       TransactionType: process.env.MPESA_TRANSACTION_TYPE || 'CustomerPayBillOnline', Amount: amount,
@@ -247,7 +318,7 @@ app.post('/api/registration/pay', auth, async (req, res, next) => {
 async function verifyDarajaCheckout(checkoutRequestId) {
   if (!process.env.MPESA_SHORTCODE || !process.env.MPESA_PASSKEY) throw new Error('M-Pesa query credentials are not configured.');
   const token = await darajaToken();
-  const timestamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14);
+  const timestamp = darajaTimestamp();
   const password = Buffer.from(`${process.env.MPESA_SHORTCODE}${process.env.MPESA_PASSKEY}${timestamp}`).toString('base64');
   const r = await fetch(`${darajaBase()}/mpesa/stkpushquery/v1/query`, {
     method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
@@ -390,14 +461,12 @@ app.post('/api/admin/withdrawals/:id/review', auth, admin, async (req, res, next
 });
 
 app.get('/api/health', (_req, res) => res.json({ ok: true, service: 'NexaEarn API' }));
-app.get('/', (_req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
-});
 app.use('/api', (_req, res) => fail(res, 404, 'API route not found.'));
 app.use((err, _req, res, _next) => {
   console.error(err?.message || err);
-  const message = process.env.NODE_ENV === 'production' ? 'A server error occurred.' : (err?.message || 'Server error');
-  res.status(500).json({ error: message });
+  const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 500;
+  const message = process.env.NODE_ENV === 'production' && status === 500 ? 'A server error occurred.' : (err?.message || 'Server error');
+  res.status(status).json({ error: message });
 });
 
 const port = Number(process.env.PORT || 3000);

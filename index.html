@@ -13,18 +13,20 @@
     <div class="panel auth-panel"><div class="tabs"><button id="loginTab" class="tab active">Login</button><button id="registerTab" class="tab">Create account</button></div>
       <form id="authForm"><h2 id="authTitle">Welcome back</h2><p id="authHint" class="muted">Sign in to continue to your dashboard.</p>
         <div id="nameField" class="field hidden"><label>Full name</label><input id="name" autocomplete="name"></div>
-        <div class="field"><label>Email address</label><input id="email" type="email" required autocomplete="email"></div>
-        <div id="phoneField" class="field hidden"><label>M-Pesa phone number</label><input id="phone" placeholder="07XXXXXXXX" inputmode="tel"></div>
+        
+        <div id="phoneField" class="field"><label>Phone number</label><input id="phone" type="tel" placeholder="07XXXXXXXX" inputmode="tel" autocomplete="tel" required></div>
         <div class="field"><label>Password</label><input id="password" type="password" minlength="10" required autocomplete="current-password"></div>
-        <div id="referralField" class="field hidden"><label>Referral code (optional)</label><input id="referral" placeholder="Enter referral code"></div>
+        <div id="otpField" class="field hidden"><label>SMS verification code</label><input id="otp" inputmode="numeric" autocomplete="one-time-code" placeholder="Enter the SMS code" maxlength="8"></div>
+        <button id="resendOtp" type="button" class="btn btn-ghost hidden">Resend verification code</button>
+        
         <button id="authSubmit" class="btn btn-primary full">Sign in</button><p id="authMessage" class="message" role="status"></p>
-        <p class="fineprint">Registration activation fee: KSh 100, paid directly through M-Pesa.</p>
+        <p class="fineprint">New accounts verify their phone by SMS. Account activation costs KSh 100, paid directly through M-Pesa.</p>
       </form>
     </div>
   </section>
 
   <section id="appView" class="hidden">
-    <div class="dashboard-head"><div><div class="eyebrow">MEMBER DASHBOARD</div><h1>Hello, <span id="memberName">Member</span></h1><p id="memberStatus" class="muted">Your account overview</p></div><span id="statusPill" class="pill">Pending activation</span></div>
+    <div class="dashboard-head"><div><div class="eyebrow">MEMBER DASHBOARD</div><h1><span id="greeting">Good evening</span>, <span id="memberName">Member</span></h1><p id="memberStatus" class="muted">Your account overview</p></div><span id="statusPill" class="pill">Pending activation</span></div>
     <div id="activationBox" class="notice hidden"><div><b>Activate your account</b><p>Pay KSh 100 using M-Pesa to unlock earning activities.</p></div><button id="activateBtn" class="btn btn-primary">Pay KSh 100</button></div>
     <div class="stats-grid">
       <article class="stat-card primary-stat"><span>AVAILABLE WITHDRAWABLE BALANCE</span><strong id="walletBalance">KSh 0</strong><small>Minimum withdrawal KSh 200</small></article>
